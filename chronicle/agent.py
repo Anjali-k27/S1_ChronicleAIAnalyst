@@ -10,7 +10,7 @@ fitness records, journal entries — and tells you what your
 data says about you that you haven't admitted yet.
 
 This file is the inference core. It handles:
-  - Gemini API configuration and single-request inference
+  - OpenRouter API configuration and single-request inference
   - Async concurrent load testing (TTFT / TPOT measurement)
   - Chronicle VRAM budget calculation (maps to local vLLM in S11.3)
   - Session verification
@@ -26,25 +26,23 @@ import certifi
 import time
 import statistics
 import os
+from pathlib import Path
 from typing import Optional
+from dotenv import load_dotenv
 from pydantic import BaseModel
-from google import genai
+
+load_dotenv(dotenv_path=Path(__file__).with_name(".env"), override=False)
 
 # ── Configuration (Session 11.1) ─────────────────────────────────
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-MODEL = "gemini-2.5-flash"
-GEMINI_REST_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    f"{MODEL}:generateContent"
-)
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+OPENROUTER_REST_URL = "https://openrouter.ai/api/v1/chat/completions"
 
-if not GEMINI_API_KEY:
+if not OPENROUTER_API_KEY:
     raise EnvironmentError(
-        "GEMINI_API_KEY environment variable is not set. "
-        "Export it before running Chronicle."
+        "OPENROUTER_API_KEY environment variable is not set. "
+        "Set it in chronicle/.env or export it before running Chronicle."
     )
-
-genai_client = genai.Client(api_key=GEMINI_API_KEY)
 
 # ── Chronicle Agent Roles (Session 11.1) ─────────────────────────
 # These are the 5 permanent agents Chronicle will run concurrently.
@@ -167,7 +165,7 @@ async def chronicle_infer(
     request_id: int,
 ) -> BenchmarkResult:
     """
-    What it does:   Fires one inference request against the Gemini API on
+    What it does:   Fires one inference request against OpenRouter on
                     behalf of a named Chronicle agent. Records TTFT and TPOT.
     When called:    By run_concurrent_analysis() for each agent slot.
     Returns:        BenchmarkResult with timing metrics.
@@ -188,17 +186,25 @@ async def chronicle_infer(
     )
 
     payload = {
-        "contents": [{"parts": [{"text": agent_prompt}]}],
-        "generationConfig": {"maxOutputTokens": 512, "temperature": 0.7},
+        "model": OPENROUTER_MODEL,
+        "messages": [{"role": "user", "content": agent_prompt}],
+        "max_tokens": 512,
+        "temperature": 0.7,
+    }
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "http://localhost:8000",
+        "X-Title": "Chronicle AI Analyst",
     }
 
     try:
         request_start = time.monotonic()
 
         async with session.post(
-            GEMINI_REST_URL,
+            OPENROUTER_REST_URL,
             json=payload,
-            params={"key": GEMINI_API_KEY},
+            headers=headers,
             timeout=aiohttp.ClientTimeout(total=60),
         ) as response:
             first_token_time = time.monotonic()
@@ -210,14 +216,14 @@ async def chronicle_infer(
                 result.error_message = err
                 return result
 
-            candidates = body.get("candidates", [])
-            if not candidates:
-                result.error_message = "No candidates returned"
+            choices = body.get("choices", [])
+            if not choices:
+                result.error_message = "No choices returned"
                 return result
 
-            text = ""
-            for part in candidates[0].get("content", {}).get("parts", []):
-                text += part.get("text", "")
+            text = choices[0].get("message", {}).get("content", "")
+            if not isinstance(text, str):
+                text = str(text)
 
             approx_tokens = max(len(text.split()), 1)
             ttft = first_token_time - request_start
@@ -244,7 +250,7 @@ async def chronicle_infer(
 async def run_concurrent_analysis(question: str) -> dict:
     """
     What it does:   Fires all 5 Chronicle agents simultaneously against the
-                    Gemini API and collects their responses and timing metrics.
+                    OpenRouter API and collects their responses and timing metrics.
     When called:    By /analyze endpoint in api.py on every user request.
     Returns:        Dict with per-agent responses and aggregate timing stats.
     Introduced:     Session 11.1. Permanent.
@@ -303,14 +309,14 @@ def run_session_verification() -> dict:
     │  SESSION 11.1 — VERIFICATION TEST                           │
     ├─────────────────────────────────────────────────────────────┤
     │  WHAT THIS TESTS:                                           │
-    │    - Gemini API key is present and valid                    │
+    │    - OpenRouter API key is present and valid                │
     │    - All 5 Chronicle agents are defined with roles          │
     │    - VRAM budget calculator runs at FP16 and INT4           │
     │    - Concurrent analysis fires and returns results          │
     │    - TTFT is measured and within acceptable range           │
     ├─────────────────────────────────────────────────────────────┤
     │  PASS CRITERIA:                                             │
-    │    ✓ GEMINI_API_KEY present in environment                  │
+    │    ✓ OPENROUTER_API_KEY present in environment              │
     │    ✓ All 5 agents defined: ingestion, pattern, timeline,    │
     │      brutality, synthesis                                   │
     │    ✓ FP16 VRAM budget calculates > 0 GB                     │
@@ -319,7 +325,7 @@ def run_session_verification() -> dict:
     ├─────────────────────────────────────────────────────────────┤
     │  WHAT A PASS PROVES:                                        │
     │    Chronicle's inference foundation is operational.         │
-    │    All 5 agents can fire concurrently against Gemini.       │
+    │    All 5 agents can fire concurrently via OpenRouter.       │
     │    VRAM budget calculation is ready for S11.2 quantization. │
     └─────────────────────────────────────────────────────────────┘
     """
@@ -327,11 +333,11 @@ def run_session_verification() -> dict:
     start = time.monotonic()
 
     # CHECK 1: API key present
-    key_present = bool(GEMINI_API_KEY)
+    key_present = bool(OPENROUTER_API_KEY)
     checks.append({
-        "label":        "GEMINI_API_KEY present in environment",
+        "label":        "OPENROUTER_API_KEY present in environment",
         "passed":       key_present,
-        "note":         "Found" if key_present else "MISSING — export GEMINI_API_KEY",
+        "note":         "Found" if key_present else "MISSING — export OPENROUTER_API_KEY",
     })
 
     # CHECK 2: All 5 agents defined
